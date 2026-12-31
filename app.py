@@ -1,21 +1,48 @@
-import streamlit as st
-import yfinance as yf
-import pandas as pd
-import ta
-import requests
-import warnings
-import time
+import logging
 import smtplib
+import time
+from datetime import datetime, timedelta
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-from datetime import date
+from io import StringIO
 from urllib.parse import urlencode
+from zoneinfo import ZoneInfo
 
 import gspread
-from google.oauth2.service_account import Credentials
 import httpx
+import pandas as pd
+import requests
+import streamlit as st
+import urllib3
+import yfinance as yf
+from google.oauth2.service_account import Credentials
 
-warnings.filterwarnings("ignore")
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("tw_screener")
+
+# -------------------------------------------------
+# 可調參數（要改策略門檻，改這裡就好，掃描與回測會一起生效）
+# -------------------------------------------------
+TZ              = ZoneInfo("Asia/Taipei")
+HISTORY_DAYS    = 365 * 3 + 30   # 抓約 3 年，24 個月回測才夠用
+MIN_BARS        = 125            # 至少要有 120MA
+RR_RATIO        = 2.0            # 風報比 1:2
+RR_CAP          = 0.12           # 停利上限 +12%
+FEE_RATE        = 0.001425       # 手續費（單邊，未折扣）
+TAX_RATE        = 0.003          # 證交稅（賣出）
+MIN_TRADES      = 20             # 回測少於此筆數標示「樣本不足」
+PULLBACK_WINDOW = 10             # 回後買上漲：回檔觀察天數
+
+
+def now_tw():
+    return datetime.now(TZ)
+
+
+def today_tw():
+    return now_tw().date()
+
+
 
 # -------------------------------------------------
 # 頁面設定
@@ -77,23 +104,27 @@ if "code" in params and "user_info" not in st.session_state:
 if not st.session_state.get("connected"):
     st.title("台股潛伏/糾結策略篩選器")
     st.markdown("### 請先登入以使用完整功能（含個人庫存）")
-    auth_url = build_auth_url()
-    st.markdown(
-        f'<a href="{auth_url}" target="_blank">'
-        f'<button style="background:#4285F4;color:white;border:none;'
-        f'padding:12px 28px;border-radius:6px;font-size:16px;cursor:pointer;">'
-        f'使用 Google 帳號登入（新視窗）</button></a>',
-        unsafe_allow_html=True,
-    )
-    st.info("登入完成後請回到此頁重新整理（F5）即可進入系統。")
+    st.link_button("使用 Google 帳號登入（新視窗）", build_auth_url(), type="primary")
+    st.info("登入完成後，請直接使用新開的視窗；這個視窗可以關閉。重新整理（F5）會需要再登入一次。")
     st.stop()
 
-user_email = st.session_state["user_info"].get("email", "unknown")
+user_email = st.session_state["user_info"].get("email")
 user_name  = st.session_state["user_info"].get("name", "使用者")
+if not user_email:
+    st.session_state.clear()
+    st.error("讀不到登入帳號的 email，請重新整理後再登入一次。")
+    st.stop()
 
 # -------------------------------------------------
 # Google Sheets
 # -------------------------------------------------
+PORTFOLIO_COLS = [
+    "買入日期", "代號", "名稱", "族群", "策略",
+    "買入價", "成本總額(元)", "張數", "停損價", "停利價", "備註",
+]
+
+
+
 @st.cache_resource
 def get_gspread_client():
     scopes = [
@@ -107,48 +138,47 @@ def get_gspread_client():
     return gspread.authorize(creds)
 
 
-def get_or_create_user_sheet(gc, spreadsheet_id, user_email):
+def get_or_create_user_sheet(gc, spreadsheet_id, email):
     sh = gc.open_by_key(spreadsheet_id)
-    sheet_title = user_email[:50].replace("@", "_at_").replace(".", "_")
+    sheet_title = email[:50].replace("@", "_at_").replace(".", "_")
     try:
         ws = sh.worksheet(sheet_title)
     except gspread.exceptions.WorksheetNotFound:
         ws = sh.add_worksheet(title=sheet_title, rows=1000, cols=12)
-        ws.append_row([
-            "買入日期", "代號", "名稱", "族群", "策略",
-            "買入價", "成本總額(元)", "張數", "停損價", "停利價", "備註"
-        ])
+        ws.append_row(PORTFOLIO_COLS)
     return ws
 
 
-def load_portfolio(ws):
+def read_portfolio(ws):
+    """直接讀 Google Sheets，不經快取。"""
     records = ws.get_all_records()
     if not records:
-        return pd.DataFrame(columns=[
-            "買入日期", "代號", "名稱", "族群", "策略",
-            "買入價", "成本總額(元)", "張數", "停損價", "停利價", "備註"
-        ])
+        return pd.DataFrame(columns=PORTFOLIO_COLS)
     return pd.DataFrame(records)
 
 
+@st.cache_data(ttl=60, show_spinner=False)
+def load_portfolio(_ws, sheet_title):
+    """快取 60 秒，避免每次點擊都重讀；寫入後會主動清除。"""
+    return read_portfolio(_ws)
+
+
 def append_to_portfolio(ws, row):
-    ws.append_row([
-        row.get("買入日期", ""),
-        row.get("代號", ""),
-        row.get("名稱", ""),
-        row.get("族群", ""),
-        row.get("策略", ""),
-        row.get("買入價", ""),
-        row.get("成本總額(元)", ""),
-        row.get("張數", ""),
-        row.get("停損價", ""),
-        row.get("停利價", ""),
-        row.get("備註", "")
-    ])
+    ws.append_row([row.get(c, "") for c in PORTFOLIO_COLS])
+    load_portfolio.clear()
 
 
-def delete_portfolio_row(ws, row_index):
+def delete_portfolio_row(ws, row_index, expected):
+    """刪除前重讀一次，確認該列仍是畫面上看到的那一筆，避免刪錯。"""
+    load_portfolio.clear()
+    current = read_portfolio(ws)
+    if row_index >= len(current):
+        return False
+    actual = current.iloc[row_index]
+    if any(str(actual.get(c, "")) != str(expected.get(c, "")) for c in PORTFOLIO_COLS):
+        return False
     ws.delete_rows(row_index + 2)
+    return True
 
 
 if "portfolio_ws" not in st.session_state:
@@ -158,10 +188,17 @@ if "portfolio_ws" not in st.session_state:
             gc, st.secrets["SPREADSHEET_ID"], user_email
         )
     except Exception as e:
+        log.exception("Google Sheets 連線失敗")
         st.error(f"Google Sheets 連線失敗：{e}")
         st.stop()
 
 portfolio_ws = st.session_state["portfolio_ws"]
+try:
+    df_port = load_portfolio(portfolio_ws, portfolio_ws.title)
+except Exception as e:
+    log.exception("讀取庫存失敗")
+    st.error(f"讀取庫存失敗（可能是 Google Sheets 流量限制，請一分鐘後再試）：{e}")
+    st.stop()
 
 # -------------------------------------------------
 # 📧 Gmail 寄信 + 停損停利檢查
@@ -180,43 +217,51 @@ def send_alert_email(to_email, subject, html_body):
             server.sendmail(sender, to_email, msg.as_string())
         return True
     except Exception as e:
+        log.exception("寄信失敗")
         st.warning(f"寄信失敗：{e}")
         return False
 
 
 def get_latest_price(ticker):
     try:
-        hist = yf.Ticker(ticker).history(period="5d", auto_adjust=False)
-        if not hist.empty and "Close" in hist.columns:
-            return round(float(hist["Close"].dropna().iloc[-1]), 2)
+        hist = yf.Ticker(str(ticker)).history(period="5d", auto_adjust=False)
+        closes = hist["Close"].dropna() if "Close" in hist.columns else pd.Series(dtype=float)
+        if not closes.empty:
+            return round(float(closes.iloc[-1]), 2)
     except Exception:
-        pass
+        log.exception("抓取現價失敗：%s", ticker)
     return None
 
 
-def check_and_alert(df_port, to_email, force=False):
-    if df_port.empty:
-        return []
-    if force:
-        st.session_state.pop("alerted_tickers", None)
-    if "alerted_tickers" not in st.session_state:
-        st.session_state["alerted_tickers"] = set()
+def get_latest_prices(tickers):
+    return {t: get_latest_price(t) for t in dict.fromkeys(tickers)}
+
+
+def to_price(value):
+    """把試算表的價格轉成數字；空白、0、無法辨識的內容都視為未設定。"""
+    try:
+        price = float(str(value).replace(",", "").strip())
+        return price if price > 0 else None
+    except ValueError:
+        return None
+
+
+def check_and_alert(df, to_email):
+    """回傳 (觸發清單, 是否寄信成功, 抓不到價格的代號)"""
+    items = []
+    for _, row in df.iterrows():
+        sl, tp = to_price(row.get("停損價", "")), to_price(row.get("停利價", ""))
+        if sl or tp:
+            items.append((str(row.get("代號", "")).strip(), str(row.get("名稱", "")), sl, tp))
+
+    prices  = get_latest_prices(t for t, *_ in items)
+    missing = [t for t, p in prices.items() if p is None]
 
     triggered = []
-    for _, row in df_port.iterrows():
-        ticker = str(row.get("代號", "")).strip()
-        name   = str(row.get("名稱", ""))
-        sl_raw = str(row.get("停損價", "")).replace(",", "").strip()
-        tp_raw = str(row.get("停利價", "")).replace(",", "").strip()
-        if not sl_raw and not tp_raw:
-            continue
-        if ticker in st.session_state["alerted_tickers"]:
-            continue
-        price = get_latest_price(ticker)
+    for ticker, name, sl, tp in items:
+        price = prices[ticker]
         if price is None:
             continue
-        sl = float(sl_raw) if sl_raw else None
-        tp = float(tp_raw) if tp_raw else None
         hit_type = None
         if sl and price <= sl:
             hit_type = "🔴 停損觸發"
@@ -224,9 +269,9 @@ def check_and_alert(df_port, to_email, force=False):
             hit_type = "🟢 停利觸發"
         if hit_type:
             triggered.append({"代號": ticker, "名稱": name, "現價": price,
-                               "停損價": sl, "停利價": tp, "類型": hit_type})
-            st.session_state["alerted_tickers"].add(ticker)
+                              "停損價": sl, "停利價": tp, "類型": hit_type})
 
+    sent = False
     if triggered:
         rows_html = "".join([
             f"<tr>"
@@ -252,8 +297,10 @@ def check_and_alert(df_port, to_email, force=False):
             "<br><p style='color:gray;font-size:12px'>此信由台股潛伏策略篩選器自動發送，請勿回覆。</p>"
             "</body></html>"
         )
-        send_alert_email(to_email, f"台股庫存警示：{len(triggered)} 筆觸發（{date.today()}）", html_body)
-    return triggered
+        sent = send_alert_email(
+            to_email, f"台股庫存警示：{len(triggered)} 筆觸發（{today_tw()}）", html_body
+        )
+    return triggered, sent, missing
 
 
 # -------------------------------------------------
@@ -268,544 +315,394 @@ with col_user:
         st.session_state.clear()
         st.rerun()
 
+if "flash" in st.session_state:          # 新增/刪除後的提示，重新整理畫面後仍會顯示
+    st.toast(st.session_state.pop("flash"))
+
 st.markdown("""
 ---
 ### ⚠️ 免責聲明：市場沒有 100% 穩贏的策略
 **所有篩選結果僅供技術分析參考，不代表買賣建議。請務必搭配基本面與籌碼面判斷。**
+""")
 
----
-#### 🧠 停利邏輯說明
-- 🌀 **布林突破**：站穩所有均線 + 量增1.5倍，停損 = 布林中軌，停利採 1:2 風報比（上限 +12%）
-- 🛁 🚀 ⚡ **其他策略**：**1:2 風報比，但停利上限 +12%**
-  - 例：現價 100，停損 97（風險 3元）→ 停利 = min(106, 112) = 106
-  - 避免停損距離過小導致停利目標離譜地遠
----
+with st.expander("🧠 停利與回測邏輯說明"):
+    st.markdown("""
+- **停利**：1:2 風報比，上限 +12%。例：現價 100、停損 97（風險 3 元）→ 停利 = min(106, 112) = 106
+- **布林突破**的停損是布林中軌
+- **回測進場**：訊號隔天開盤買進；隔天開盤已低於停損或高於停利則放棄
+- **回測出場**：盤中碰到停損或停利即出場；同一天兩者都碰到，保守算停損；跳空則以開盤價成交
+- **回測成本**：已扣買賣手續費 0.1425% ×2 與證交稅 0.3%
+- **期末未平倉**：以最後收盤價計入損益
+- 價格採還原權息，避免除息缺口被誤判為下跌
 """)
 
 # -------------------------------------------------
-# 工具函式
+# 市場清單（名稱、產業、成交量）
 # -------------------------------------------------
+HEADERS = {"User-Agent": "Mozilla/5.0"}
+
+
 def get_chip_link(ticker):
     return f"https://tw.stock.yahoo.com/quote/{ticker.split('.')[0]}/institutional-trading"
 
 
-@st.cache_data(ttl=86400)
-def get_all_tw_tickers():
-    headers = {"User-Agent": "Mozilla/5.0"}
-    stock_map = {}
-    for mode in ["2", "4"]:
-        url = f"https://isin.twse.com.tw/isin/C_public.jsp?strMode={mode}"
+@st.cache_data(ttl=86400, show_spinner=False)
+def fetch_market_list(mode):
+    """mode 2=上市, 4=上櫃。失敗會丟出例外，因此空清單不會被快取。"""
+    suffix = {"2": ".TW", "4": ".TWO"}[mode]
+    r = requests.get(f"https://isin.twse.com.tw/isin/C_public.jsp?strMode={mode}",
+                     headers=HEADERS, verify=False, timeout=30)
+    r.raise_for_status()
+    df = pd.read_html(StringIO(r.text))[0]
+    stocks = {}
+    for code_name, industry in zip(df[0], df[4]):     # 第 0 欄=代號及名稱，第 4 欄=產業別
+        parts = str(code_name).split()
+        if len(parts) >= 2 and parts[0].isdigit() and len(parts[0]) == 4:
+            stocks[f"{parts[0]}{suffix}"] = {
+                "name": parts[1],
+                "industry": industry if isinstance(industry, str) and industry.strip() else "—",
+            }
+    if not stocks:
+        raise RuntimeError("清單是空的，來源網頁格式可能已變更")
+    return stocks
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_volumes(market):
+    """最近一個交易日的成交量（股），只用來決定掃描順序。"""
+    url, code_key, vol_key, suffix = {
+        "上市": ("https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL",
+                 "Code", "TradeVolume", ".TW"),
+        "上櫃": ("https://www.tpex.org.tw/openapi/v1/tpex_mainboard_quotes",
+                 "SecuritiesCompanyCode", "TradingShares", ".TWO"),
+    }[market]
+    r = requests.get(url, headers=HEADERS, verify=False, timeout=20)
+    r.raise_for_status()
+    volumes = {}
+    for item in r.json():
+        volume = pd.to_numeric(str(item.get(vol_key, "")).replace(",", ""), errors="coerce")
+        if pd.notna(volume):
+            volumes[f"{str(item.get(code_key, '')).strip()}{suffix}"] = float(volume)
+    if not volumes:
+        raise RuntimeError("沒有成交量資料，來源欄位可能已變更")
+    return volumes
+
+
+def fetch_or_wait(fetch, key):
+    """來源故障時 5 分鐘內不重試，避免每次點擊都卡在等待逾時。"""
+    failures = st.session_state.setdefault("source_failures", {})
+    slot = f"{fetch.__name__}:{key}"
+    if slot in failures and time.time() - failures[slot][0] < 300:
+        raise RuntimeError(failures[slot][1])
+    try:
+        data = fetch(key)
+    except Exception as e:
+        log.exception("資料來源抓取失敗：%s", slot)
+        failures[slot] = (time.time(), str(e))
+        raise
+    failures.pop(slot, None)
+    return data
+
+
+def load_universe():
+    stocks, errors = {}, []
+    for mode, label in (("2", "上市"), ("4", "上櫃")):
         try:
-            r = requests.get(url, headers=headers, verify=False, timeout=10)
-            df = pd.read_html(r.text)[0].iloc[1:]
-            for item in df[0]:
-                data = str(item).split()
-                if len(data) >= 2 and data[0].isdigit() and len(data[0]) == 4:
-                    suffix = ".TWO" if mode == "4" else ".TW"
-                    stock_map[f"{data[0]}{suffix}"] = data[1]
+            stocks.update(fetch_or_wait(fetch_market_list, mode))
+        except Exception as e:
+            errors.append(f"{label}清單抓取失敗：{e}")
+    return stocks, errors
+
+
+def load_volumes():
+    volumes, errors = {}, []
+    for market in ("上市", "上櫃"):
+        try:
+            volumes.update(fetch_or_wait(fetch_volumes, market))
         except Exception:
-            pass
-    return stock_map
+            errors.append(f"{market}成交量抓取失敗，這些股票會排在掃描順序最後")
+    return volumes, errors
 
 
-TWSE_INDUSTRY_CODE = {
-    "01":"水泥工業","02":"食品工業","03":"塑膠工業","04":"紡織纖維",
-    "05":"電機機械","06":"電器電纜","07":"化學生技醫療","08":"玻璃陶瓷",
-    "09":"造紙工業","10":"鋼鐵工業","11":"橡膠工業","12":"汽車工業",
-    "13":"電子工業","14":"建材營造","15":"航運業","16":"觀光餐旅",
-    "17":"金融保險","18":"貿易百貨","19":"綜合","20":"其他",
-    "21":"化學工業","22":"生技醫療業","23":"油電燃氣業","24":"半導體業",
-    "25":"電腦及週邊設備業","26":"光電業","27":"通信網路業",
-    "28":"電子零組件業","29":"電子通路業","30":"資訊服務業",
-    "31":"其他電子業","32":"文化創意業","33":"農業科技業",
-    "34":"電子商務","35":"綠能環保","36":"數位雲端",
-    "37":"運動休閒","38":"居家生活","W2":"上櫃電子","W3":"上櫃生技",
-}
-
-
-@st.cache_data(ttl=86400)
-def get_sector_map():
-    headers = {"User-Agent": "Mozilla/5.0"}
-    sector_map = {}
-
-    def resolve(raw):
-        raw = str(raw).strip()
-        if not raw or raw in ("nan", "None", ""):
-            return ""
-        if raw.isdigit():
-            return TWSE_INDUSTRY_CODE.get(raw.zfill(2), f"產業{raw}")
-        return TWSE_INDUSTRY_CODE.get(raw, raw)
-
-    try:
-        r = requests.get(
-            "https://openapi.twse.com.tw/v1/opendata/t187ap03_L",
-            headers=headers, verify=False, timeout=15
-        )
-        for item in r.json():
-            code = str(item.get("公司代號", "")).strip()
-            if code.isdigit() and len(code) == 4:
-                ind = resolve(item.get("產業別", ""))
-                if ind:
-                    sector_map[f"{code}.TW"] = ind
-    except Exception:
-        pass
-
-    try:
-        r = requests.get(
-            "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_peratio_analysis",
-            headers=headers, verify=False, timeout=15
-        )
-        for item in r.json():
-            code = str(item.get("SecuritiesCompanyCode", "")).strip()
-            if code.isdigit() and len(code) == 4:
-                ind = resolve(item.get("IndustryType", ""))
-                if ind:
-                    sector_map[f"{code}.TWO"] = ind
-    except Exception:
-        pass
-
-    return sector_map
-
-
-def get_sector(ticker, sector_map):
-    return sector_map.get(ticker, "—")
+# -------------------------------------------------
+# 歷史行情
+# -------------------------------------------------
+OHLCV = ["Open", "High", "Low", "Close", "Volume"]
 
 
 def clean_ohlcv_df(df):
-    if df is None or df.empty:
+    if df is None or df.empty or any(c not in df.columns for c in OHLCV):
         return pd.DataFrame()
-    df = df.copy()
-    if isinstance(df.columns, pd.MultiIndex):
-        df.columns = df.columns.get_level_values(-1)
-    needed = ["Open", "High", "Low", "Close", "Volume"]
-    df = df[[c for c in needed if c in df.columns]].copy()
-    for col in needed:
-        if col not in df.columns:
-            return pd.DataFrame()
-        df[col] = pd.to_numeric(df[col], errors="coerce")
-    return df.dropna(subset=["Open", "High", "Low", "Close", "Volume"])
+    return df[OHLCV].apply(pd.to_numeric, errors="coerce").dropna()
 
 
-def download_batch_data(tickers_batch):
-    if not tickers_batch:
-        return {}
-    try:
-        data = yf.download(
-            tickers_batch, period="2y", interval="1d",
-            group_by="ticker", progress=False, threads=True, auto_adjust=False
-        )
-        result_dict = {}
-        if len(tickers_batch) == 1:
-            df = clean_ohlcv_df(data)
-            if not df.empty:
-                result_dict[tickers_batch[0]] = df
-            return result_dict
+@st.cache_data(ttl=1800, show_spinner=False, max_entries=60)
+def download_batch_data(tickers_batch, start):
+    """tickers_batch 必須是 tuple。整批失敗會丟例外，因此不會被快取。"""
+    data = yf.download(
+        list(tickers_batch), start=start, interval="1d",
+        group_by="ticker", progress=False, threads=True, auto_adjust=True,
+    )
+    result = {}
+    if data is not None and not data.empty:
+        available = set(data.columns.get_level_values(0))
         for t in tickers_batch:
-            try:
-                if t in data.columns.levels[0]:
-                    df = clean_ohlcv_df(data[t].copy())
-                    if not df.empty:
-                        result_dict[t] = df
-            except Exception:
-                continue
-        return result_dict
-    except Exception:
-        return {}
+            if t in available:
+                df = clean_ohlcv_df(data[t])
+                if not df.empty:
+                    result[t] = df
+    if not result:
+        raise RuntimeError("這一批沒有取得任何行情")
+    return result
+
+
+def download_with_retry(batch, start, attempts=2):
+    for n in range(attempts):
+        try:
+            return download_batch_data(batch, start)
+        except Exception as e:
+            log.warning("下載失敗（第 %d 次）%s...：%s", n + 1, batch[0], e)
+            if n + 1 < attempts:
+                time.sleep(2)
+    return {}
 
 
 # -------------------------------------------------
-# ★ 核心：停利計算（1:2 風報比，上限 +12%）
+# 指標：每檔只算一次，所有策略與回測共用
 # -------------------------------------------------
-def calculate_risk_reward(c_now, sl_price, date_now, custom_target=None, rr_cap=0.12):
-    """
-    custom_target : 直接指定停利
-    rr_cap        : 停利上限，預設 12%
-    一般策略邏輯  : 停利 = min( 現價 + 風險×2, 現價×1.12 )
-    """
-    sl_price = round(sl_price, 2)
-    risk = c_now - sl_price
-    if risk <= 0:
+def compute_indicators(df):
+    ind = df.copy()
+    close, volume = df["Close"], df["Volume"]
+    for n in (5, 10, 20, 60, 120):
+        ind[f"ma{n}"] = close.rolling(n).mean()
+    ind["bb_upper"]   = ind["ma20"] + 2 * close.rolling(20).std(ddof=0)
+    ind["above_all"]  = pd.concat([close > ind[f"ma{n}"] for n in (5, 10, 20, 60, 120)], axis=1).all(axis=1)
+    ind["prev_close"] = close.shift(1)
+    ind["prev_vol"]   = volume.shift(1)
+    ind["avg_vol5"]   = volume.rolling(5).mean().shift(1)            # 前 5 日均量，不含當日
+    ind["high_n"]     = df["High"].rolling(PULLBACK_WINDOW).max().shift(1)
+    ind["low_n"]      = df["Low"].rolling(PULLBACK_WINDOW).min().shift(1)
+    touched           = (df["Low"] <= ind["ma5"]) | (df["Low"] <= ind["ma10"])
+    ind["touched_n"]  = touched.astype(int).rolling(PULLBACK_WINDOW).max().shift(1) == 1
+    ind["body_pct"]   = (close / df["Open"] - 1) * 100
+    ind["bias5"]      = (close / ind["ma5"] - 1) * 100
+    return ind
+
+
+# -------------------------------------------------
+# 策略：每個策略 = 訊號函式 + 顯示欄位函式
+# 訊號函式回傳 (每日是否觸發, 每日停損價)；掃描看最後一天，回測看歷史每一天
+# -------------------------------------------------
+def signal_strong_trend(d, p):
+    """強勢回測：低點破前日低，曾跌破 5/10MA 後收盤站回，且在 120MA 之上"""
+    sig = (
+        (d["Volume"] >= 1_000_000) & (d["Close"] > 20) & (d["Close"] > d["ma120"])
+        & (d["Low"] < d["Low"].shift(1))
+        & ((d["Low"] < d["ma5"]) | (d["Low"] < d["ma10"]))
+        & ((d["Close"] > d["ma5"] * 1.001) | (d["Close"] > d["ma10"] * 1.001))
+    )
+    return sig, d["Low"]
+
+
+def signal_bollinger(d, p):
+    """布林突破：收盤過上軌 + 站穩所有均線 + 量增 1.5 倍，停損 = 布林中軌"""
+    sig = (
+        (d["Volume"] >= 500_000) & (d["prev_vol"] > 0) & (d["Volume"] >= d["prev_vol"] * 1.5)
+        & (d["Close"] > d["bb_upper"]) & d["above_all"]
+    )
+    return sig, d["ma20"]
+
+
+def signal_washout(d, p):
+    """爆量回檔：前一日爆量黑K仍站 5MA，今日續黑仍站穩所有均線，乖離 <= 6%"""
+    prev_avg5 = d["Volume"].rolling(5).mean().shift(2)               # 前一日之前的 5 日均量
+    sig = (
+        (d["Volume"] >= 500_000)
+        & (d["Close"] < d["Open"]) & (d["prev_close"] < d["Open"].shift(1))
+        & (d["prev_close"] > d["ma5"].shift(1)) & d["above_all"] & (d["bias5"] <= 6)
+        & (d["prev_vol"] >= prev_avg5 * p["washout_vol"])
+    )
+    return sig, d["ma5"] * 0.99
+
+
+def signal_pullback(d, p):
+    """回後買上漲：近 N 日曾回檔碰 5/10MA + 紅K實體 >2% 過近 N 日高 + 量增 1.5 倍"""
+    sig = (
+        (d["Volume"] >= 1_000_000) & (d["Close"] >= 10)
+        & (d["body_pct"] > 2.0) & d["above_all"]
+        & (d["Close"] > d["high_n"]) & d["touched_n"]
+        & (d["avg_vol5"] > 0) & (d["Volume"] >= d["avg_vol5"] * 1.5)
+    )
+    return sig, d["low_n"] * 0.99
+
+
+def fields_strong_trend(d):
+    x = d.iloc[-1]
+    return {"今日低點": x["Low"], "昨日低點": d["Low"].iloc[-2], "5MA": x["ma5"], "10MA": x["ma10"],
+            "站回均線": "5MA" if x["Close"] > x["ma5"] * 1.001 else "10MA"}
+
+
+def fields_bollinger(d):
+    x = d.iloc[-1]
+    return {"布林上軌": x["bb_upper"], "布林中線": x["ma20"], "量增倍數": x["Volume"] / x["prev_vol"]}
+
+
+def fields_washout(d):
+    x = d.iloc[-1]
+    return {"5日乖離率": x["bias5"],
+            "昨日爆量倍數": x["prev_vol"] / d["Volume"].iloc[-7:-2].mean()}
+
+
+def fields_pullback(d):
+    x = d.iloc[-1]
+    return {"紅K實體": x["body_pct"], f"近{PULLBACK_WINDOW}日高點": x["high_n"],
+            "回檔低點": x["low_n"], "量增倍數": x["Volume"] / x["avg_vol5"]}
+
+
+STRATEGIES = {
+    "⚡ 強勢回測 5/10MA (底底低)":           (signal_strong_trend, fields_strong_trend),
+    "🌀 布林突破 (站穩所有均線+量增1.5倍)": (signal_bollinger, fields_bollinger),
+    "🛁 爆量回檔 (雙黑K站5MA)":              (signal_washout, fields_washout),
+    f"🚀 回後買上漲 (紅K過近{PULLBACK_WINDOW}日高)": (signal_pullback, fields_pullback),
+}
+PULLBACK_KEY = list(STRATEGIES)[3]
+
+
+# -------------------------------------------------
+# 停利計算（掃描與回測共用）
+# -------------------------------------------------
+def calc_levels(close, stop):
+    """回傳 (停損, 停利)；停損不低於現價時回傳 None"""
+    stop = round(float(stop), 2)
+    risk = close - stop
+    if not risk > 0:
         return None
-
-    today_str   = date.today().strftime('%Y-%m-%d')
-    signal_date = date_now.strftime('%Y-%m-%d')
-
-    if custom_target:
-        target_price     = round(custom_target, 2)
-        potential_profit = (target_price - c_now) / c_now
-    else:
-        tp_by_rr     = c_now + risk * 2.0          # 1:2 風報比
-        tp_capped    = c_now * (1 + rr_cap)         # 上限 +12%
-        target_price = round(min(tp_by_rr, tp_capped), 2)
-        potential_profit = (target_price - c_now) / c_now
-
-    return {
-        "訊號日期":   f"🆕 {signal_date}" if signal_date == today_str else signal_date,
-        "停損價(SL)": sl_price,
-        "停利價(TP)": target_price,
-        "潛在獲利":   f"{round(potential_profit * 100, 1)}%"
-    }
-
-
-# -------------------------------------------------
-# 回測輔助：與 calculate_risk_reward 相同的 TP 邏輯
-# -------------------------------------------------
-def _bt_tp(c, sl, custom_tp=None, rr_cap=0.12):
-    if custom_tp is not None:
-        return custom_tp
-    risk = c - sl
-    if risk <= 0:
-        return c * 1.05
-    return min(c + risk * 2.0, c * (1 + rr_cap))
+    return stop, round(min(close + risk * RR_RATIO, close * (1 + RR_CAP)), 2)
 
 
 # -------------------------------------------------
 # 回測引擎
 # -------------------------------------------------
-def run_backtest(df, strategy_type, months):
-    try:
-        lookback  = months * 22
-        if len(df) < lookback + 20:
-            return None
+def net_return(entry, exit_price):
+    return exit_price * (1 - FEE_RATE - TAX_RATE) / (entry * (1 + FEE_RATE)) - 1
 
-        trades, in_position = [], False
-        entry_price = target_price = stop_loss_price = 0
-        start_idx   = max(len(df) - lookback, 125)
 
-        close  = df["Close"];  open_p = df["Open"]
-        high   = df["High"];   low    = df["Low"];  volume = df["Volume"]
+def run_backtest(d, signal, stops, months):
+    lookback = months * 22
+    if len(d) < lookback + 20:
+        return {"備註": "上市時間不足"}
 
-        ma5   = ta.trend.sma_indicator(close, 5)
-        ma10  = ta.trend.sma_indicator(close, 10)
-        ma20  = ta.trend.sma_indicator(close, 20)
-        ma60  = ta.trend.sma_indicator(close, 60)
-        ma120 = ta.trend.sma_indicator(close, 120)
-        bb20  = ta.volatility.BollingerBands(close=close, window=20, window_dev=2)
+    o, h, l, c = (d[k].to_numpy() for k in ("Open", "High", "Low", "Close"))
+    sig, stop_arr = signal.to_numpy(), stops.to_numpy()
+    last   = len(d) - 1
+    trades = []
+    i      = max(len(d) - lookback, MIN_BARS)
 
-        # ★ 回後買上漲用的滾動指標（統一常數，跟即時掃描共用同一套定義）
-        PULLBACK_WINDOW = 10
-        VOL_RATIO_THRESHOLD = 1.5
-        high_roll_max10 = high.rolling(PULLBACK_WINDOW).max().shift(1)
-        low_roll_min10  = low.rolling(PULLBACK_WINDOW).min().shift(1)
-        vol_roll_avg5   = volume.rolling(5).mean().shift(1)
-        touched_series  = ((low <= ma5) | (low <= ma10)).astype(int)
-        touched_roll10  = touched_series.rolling(PULLBACK_WINDOW).max().shift(1)
+    while i < last:                       # 最後一天的訊號還沒有隔日開盤，不列入
+        levels = calc_levels(c[i], stop_arr[i]) if sig[i] else None
+        if levels is None:
+            i += 1
+            continue
+        sl, tp = levels
+        entry  = o[i + 1]
+        if not sl < entry < tp:           # 隔日跳空超出範圍，放棄進場
+            i += 1
+            continue
 
-        for i in range(start_idx, len(df) - 1):
-            c_curr = float(close.iloc[i])
-            h_curr = float(high.iloc[i])
-            l_curr = float(low.iloc[i])
-            o_curr = float(open_p.iloc[i])
+        exit_price, j = None, i + 1
+        while j <= last:
+            if l[j] <= sl:                # 同日都碰到時先算停損
+                exit_price = min(o[j], sl)
+                break
+            if h[j] >= tp:
+                exit_price = max(o[j], tp)
+                break
+            j += 1
+        if exit_price is None:            # 期末未平倉，以最後收盤價計
+            exit_price, j = c[last], last
+        trades.append(net_return(entry, exit_price))
+        i = j                             # 出場當天收盤的新訊號可再次進場
 
-            # ── 持倉管理 ──
-            if in_position:
-                if h_curr >= target_price:
-                    trades.append((target_price - entry_price) / entry_price)
-                    in_position = False; continue
-                if c_curr < stop_loss_price:
-                    trades.append((c_curr - entry_price) / entry_price)
-                    in_position = False; continue
-                continue
+    if not trades:
+        return {"總交易": 0, "備註": "無訊號"}
+    return {
+        "回測勝率": sum(t > 0 for t in trades) / len(trades) * 100,
+        "平均獲利": sum(trades) / len(trades) * 100,
+        "總交易":   len(trades),
+        "備註":     "樣本不足" if len(trades) < MIN_TRADES else "",
+    }
 
-            if volume.iloc[i] < 500_000:
-                continue
 
-            signal = False; curr_sl = curr_tp = 0
-
-            # 🌀 布林突破 → 站穩所有均線 + 量增1.5倍，停利 1:2 上限 12%
-            elif_check = strategy_type == "bollinger_breakout" and i >= 1
-            if elif_check:
-                upper = bb20.bollinger_hband().iloc[i]
-                mid   = bb20.bollinger_mavg().iloc[i]
-                m5, m10, m20 = ma5.iloc[i], ma10.iloc[i], ma20.iloc[i]
-                m60, m120    = ma60.iloc[i], ma120.iloc[i]
-                v_curr = float(volume.iloc[i]); v_prev = float(volume.iloc[i - 1])
-                if all(pd.notna(v) for v in [upper, mid, m5, m10, m20, m60, m120]) and v_prev > 0:
-                    if (c_curr > float(upper) and c_curr > float(m5) and c_curr > float(m10)
-                            and c_curr > float(m20) and c_curr > float(m60) and c_curr > float(m120)
-                            and v_curr >= v_prev * 1.5):
-                        signal = True; curr_sl = float(mid)
-                        curr_tp = _bt_tp(c_curr, curr_sl)
-
-            # 🛁 爆量回檔 → 1:2 上限 12%
-            elif strategy_type == "washout" and i >= 1:
-                cp  = float(close.iloc[i-1]); op = float(open_p.iloc[i-1])
-                m5c = float(ma5.iloc[i]);     m5p= float(ma5.iloc[i-1])
-                bias= (c_curr - m5c) / m5c * 100
-                if (cp < op and cp > m5p and c_curr < o_curr and c_curr > m5c and
-                        c_curr > ma20.iloc[i] and c_curr > ma60.iloc[i] and
-                        c_curr > ma120.iloc[i] and bias <= 6):
-                    signal = True; curr_sl = m5c * 0.99
-                    curr_tp = _bt_tp(c_curr, curr_sl)
-
-            # 🚀 回後買上漲 → 回檔確認 + 近期高點 + 量增1.5倍，停利1:2上限12%
-            elif strategy_type == "pullback_buy_breakout" and i >= 1:
-                rh = high_roll_max10.iloc[i]
-                lm = low_roll_min10.iloc[i]
-                va = vol_roll_avg5.iloc[i]
-                tp_flag = touched_roll10.iloc[i]
-                if pd.notna(rh) and pd.notna(lm) and pd.notna(va) and pd.notna(tp_flag) and va > 0 and o_curr > 0:
-                    body_pct_bt = (c_curr - o_curr) / o_curr * 100
-                    if (c_curr > o_curr and body_pct_bt > 2.0 and c_curr > rh and
-                            c_curr > ma5.iloc[i] and c_curr > ma10.iloc[i] and c_curr > ma20.iloc[i] and
-                            c_curr > ma60.iloc[i] and c_curr > ma120.iloc[i] and
-                            tp_flag == 1 and volume.iloc[i] >= va * VOL_RATIO_THRESHOLD):
-                        signal = True; curr_sl = lm * 0.99
-                        curr_tp = _bt_tp(c_curr, curr_sl)
-
-            # ⚡ 強勢回測 5/10MA → 1:2 上限 12%
-            elif strategy_type == "strong_trend_ma5" and i >= 1:
-                if c_curr >= 20 and c_curr > ma120.iloc[i]:
-                    lp = float(low.iloc[i-1])
-                    m5 = float(ma5.iloc[i]); m10 = float(ma10.iloc[i])
-                    if (l_curr < lp and (l_curr < m5 or l_curr < m10) and
-                            (c_curr > m5 * 1.001 or c_curr > m10 * 1.001)):
-                        signal = True; curr_sl = l_curr
-                        curr_tp = _bt_tp(c_curr, curr_sl)
-
-            if signal:
-                in_position = True; entry_price = c_curr
-                stop_loss_price = curr_sl; target_price = curr_tp
-
-        if not trades:
-            return {"回測勝率": "無訊號", "平均獲利": "0%", "總交易": 0}
-        wc = sum(1 for p in trades if p > 0)
-        return {
-            "回測勝率": f"{round(wc / len(trades) * 100, 1)}%",
-            "平均獲利": f"{round(sum(trades) / len(trades) * 100, 2)}%",
-            "總交易":   len(trades)
+def scan_ticker(ticker, info, df, selected, params, months):
+    """回傳 {策略名稱: 結果列}"""
+    if len(df) < MIN_BARS:
+        return {}
+    d, hits = compute_indicators(df), {}
+    for key in selected:
+        if key == PULLBACK_KEY and ticker.startswith("28"):   # 沿用原設定：排除金融股
+            continue
+        signal_fn, fields_fn = STRATEGIES[key]
+        signal, stops = signal_fn(d, params)
+        if not signal.iloc[-1]:
+            continue
+        close  = float(d["Close"].iloc[-1])
+        levels = calc_levels(close, stops.iloc[-1])
+        if levels is None:
+            continue
+        sl, tp = levels
+        hits[key] = {
+            "訊號日期": d.index[-1].strftime("%Y-%m-%d"),
+            "代號": ticker, "名稱": info["name"], "族群": info["industry"],
+            "現價": round(close, 2),
+            "漲幅": (close / float(d["prev_close"].iloc[-1]) - 1) * 100,
+            **fields_fn(d),
+            "停損價(SL)": sl, "停利價(TP)": tp, "潛在獲利": (tp / close - 1) * 100,
+            **run_backtest(d, signal, stops, months),
+            "外資詳情": get_chip_link(ticker),
         }
-    except Exception:
-        return None
+    return hits
 
-
-# -------------------------------------------------
-# 策略函式
-# -------------------------------------------------
-
-def strategy_bollinger_breakout(ticker, name, df, backtest_months):
-    """布林突破：收盤價突破上軌 + 站穩所有均線 + 量增1.5倍，停利 1:2（上限+12%）"""
-    try:
-        if len(df) < 125: return None
-        close = df["Close"]; volume = df["Volume"]
-        c_now = float(close.iloc[-1])
-        v_now = float(volume.iloc[-1]); v_prev = float(volume.iloc[-2])
-        if v_now < 500_000: return None
-        if v_prev <= 0 or v_now < v_prev * 1.5: return None   # ★ 量增 1.5 倍濾網
-
-        ma5   = ta.trend.sma_indicator(close, 5)
-        ma10  = ta.trend.sma_indicator(close, 10)
-        ma20  = ta.trend.sma_indicator(close, 20)
-        ma60  = ta.trend.sma_indicator(close, 60)
-        ma120 = ta.trend.sma_indicator(close, 120)
-
-        ma5_now, ma10_now, ma20_now = float(ma5.iloc[-1]), float(ma10.iloc[-1]), float(ma20.iloc[-1])
-        ma60_now, ma120_now = float(ma60.iloc[-1]), float(ma120.iloc[-1])
-
-        bb = ta.volatility.BollingerBands(close=close, window=20, window_dev=2)
-        upper_now = float(bb.bollinger_hband().iloc[-1])
-        mid_now   = float(bb.bollinger_mavg().iloc[-1])
-        if pd.isna(upper_now) or pd.isna(mid_now): return None
-
-        # 突破上軌
-        if c_now <= upper_now: return None
-        # 站穩所有均線
-        if not (c_now > ma5_now and c_now > ma10_now and c_now > ma20_now
-                and c_now > ma60_now and c_now > ma120_now):
-            return None
-
-        vol_ratio = v_now / v_prev
-        bt_res = run_backtest(df, "bollinger_breakout", backtest_months)
-        rr = calculate_risk_reward(c_now, mid_now, df.index[-1])  # 停損=布林中軌，1:2上限12%
-        if rr is None: return None
-
-        return {
-            "代號": ticker, "名稱": name, "現價": round(c_now, 2),
-            "布林上軌": round(upper_now, 2), "布林中線": round(mid_now, 2),
-            "量增倍數": f"{round(vol_ratio, 2)}x",
-            **rr, **(bt_res or {}),
-            "外資詳情": get_chip_link(ticker), "狀態": "布林突破上軌+站穩均線+量增1.5倍 🌀"
-        }
-    except Exception:
-        return None
-
-
-def strategy_washout_rebound(ticker, name, df, backtest_months):
-    """停利 = 1:2 風報比，上限 +12%"""
-    try:
-        if len(df) < 125: return None
-        close = df["Close"]; open_p = df["Open"]; volume = df["Volume"]
-        if float(volume.iloc[-1]) < 500_000: return None
-        ma5   = ta.trend.sma_indicator(close, 5)
-        ma10  = ta.trend.sma_indicator(close, 10)
-        ma20  = ta.trend.sma_indicator(close, 20)
-        ma60  = ta.trend.sma_indicator(close, 60)
-        ma120 = ta.trend.sma_indicator(close, 120)
-        c_now = float(close.iloc[-1]); o_now = float(open_p.iloc[-1])
-        c_prev= float(close.iloc[-2]); o_prev= float(open_p.iloc[-2])
-        ma5_now = float(ma5.iloc[-1]); ma5_prev = float(ma5.iloc[-2])
-        if c_prev >= o_prev or c_prev <= ma5_prev or c_now >= o_now or c_now <= ma5_now: return None
-        if not (c_now > float(ma10.iloc[-1]) and c_now > float(ma20.iloc[-1]) and
-                c_now > float(ma60.iloc[-1]) and c_now > float(ma120.iloc[-1])): return None
-        bias_5 = (c_now - ma5_now) / ma5_now * 100
-        if bias_5 > 6: return None
-        pct_change = (c_now - c_prev) / c_prev * 100
-        bt_res = run_backtest(df, "washout", backtest_months)
-        rr = calculate_risk_reward(c_now, ma5_now * 0.99, df.index[-1])   # 1:2，上限 12%
-        if rr is None: return None
-        return {
-            "代號": ticker, "名稱": name, "現價": round(c_now, 2),
-            "漲幅": f"{round(pct_change, 2)}%",
-            "5日乖離率": f"{round(bias_5, 2)}%",
-            **rr, **(bt_res or {}),
-            "外資詳情": get_chip_link(ticker), "狀態": "強勢回檔黑K 🛁"
-        }
-    except Exception: return None
-
-
-def strategy_pullback_buy_breakout(ticker, name, df, backtest_months,
-                                    pullback_window=10, vol_ratio_threshold=1.5):
-    """回後買上漲：近N日內回檔曾碰5MA/10MA + 站穩所有均線 + 過近期高點 + 量增1.5倍，停利1:2上限+12%"""
-    try:
-        if len(df) < 130: return None
-        close = df["Close"]; open_p = df["Open"]; high = df["High"]; low = df["Low"]; volume = df["Volume"]
-        c_now = float(close.iloc[-1]); o_now = float(open_p.iloc[-1])
-        v_now = float(volume.iloc[-1])
-        if v_now < 1_000_000 or c_now < 10 or ticker.startswith("28"): return None
-        if o_now <= 0: return None
-
-        ma5   = ta.trend.sma_indicator(close, 5)
-        ma10  = ta.trend.sma_indicator(close, 10)
-        ma20  = ta.trend.sma_indicator(close, 20)
-        ma60  = ta.trend.sma_indicator(close, 60)
-        ma120 = ta.trend.sma_indicator(close, 120)
-
-        ma5_now, ma10_now, ma20_now = float(ma5.iloc[-1]), float(ma10.iloc[-1]), float(ma20.iloc[-1])
-        ma60_now, ma120_now = float(ma60.iloc[-1]), float(ma120.iloc[-1])
-
-        # 今日收紅K，實體 >2%
-        if c_now <= o_now: return None
-        body_pct = (c_now - o_now) / o_now * 100
-        if body_pct <= 2.0: return None
-
-        # 站穩所有均線
-        if not (c_now > ma5_now and c_now > ma10_now and c_now > ma20_now
-                and c_now > ma60_now and c_now > ma120_now):
-            return None
-
-        # ★ 前高改用近N日高點（不含今天）
-        recent_high = float(high.iloc[-(pullback_window + 1):-1].max())
-        if c_now <= recent_high: return None
-
-        # ★ 回檔確認：近N日內（不含今天）曾經觸及或跌破 5MA 或 10MA
-        recent_low_s  = low.iloc[-(pullback_window + 1):-1]
-        recent_ma5_s  = ma5.iloc[-(pullback_window + 1):-1]
-        recent_ma10_s = ma10.iloc[-(pullback_window + 1):-1]
-        touched_pullback = ((recent_low_s <= recent_ma5_s) | (recent_low_s <= recent_ma10_s)).any()
-        if not touched_pullback: return None
-
-        # ★ 量能相對比較：今日量 ≥ 近5日均量(不含今天) × 1.5倍
-        avg_vol_5 = float(volume.iloc[-6:-1].mean())
-        if avg_vol_5 <= 0 or v_now < avg_vol_5 * vol_ratio_threshold: return None
-        vol_ratio = v_now / avg_vol_5
-
-        # 停損 = 回檔期間最低點 × 0.99（跌破代表假突破）
-        pullback_low = float(low.iloc[-(pullback_window + 1):-1].min())
-
-        total_pct = (c_now - float(close.iloc[-2])) / float(close.iloc[-2]) * 100
-        bt_res = run_backtest(df, "pullback_buy_breakout", backtest_months)
-        rr = calculate_risk_reward(c_now, pullback_low * 0.99, df.index[-1])
-        if rr is None: return None
-
-        return {
-            "代號": ticker, "名稱": name, "現價": round(c_now, 2),
-            "今日漲幅": f"{round(total_pct, 2)}%",
-            "紅K實體": f"{round(body_pct, 2)}%",
-            f"近{pullback_window}日高點": round(recent_high, 2),
-            "回檔低點": round(pullback_low, 2),
-            "量增倍數(比5日均量)": f"{round(vol_ratio, 2)}x",
-            **rr, **(bt_res or {}),
-            "外資詳情": get_chip_link(ticker), "狀態": "回檔止跌回升過前高 🚀"
-        }
-    except Exception:
-        return None
-
-
-def strategy_strong_trend_ma5(ticker, name, df, backtest_months):
-    """停利 = 1:2 風報比，上限 +12%"""
-    try:
-        if len(df) < 130: return None
-        close = df["Close"]; low = df["Low"]; volume = df["Volume"]
-        c_now = float(close.iloc[-1]); l_now = float(low.iloc[-1])
-        l_prev= float(low.iloc[-2]);   v_now = float(volume.iloc[-1])
-        if v_now < 1_000_000 or c_now <= 20: return None
-        ma5   = ta.trend.sma_indicator(close, 5)
-        ma10  = ta.trend.sma_indicator(close, 10)
-        ma120 = ta.trend.sma_indicator(close, 120)
-        ma5_now = float(ma5.iloc[-1]); ma10_now = float(ma10.iloc[-1])
-        ma120_now = float(ma120.iloc[-1])
-        if c_now <= ma120_now: return None
-        if not (l_now < l_prev and
-                (l_now < ma5_now or l_now < ma10_now) and
-                (c_now > ma5_now * 1.001 or c_now > ma10_now * 1.001)): return None
-        reclaim_label = "5MA" if c_now > ma5_now * 1.001 else "10MA"
-        bt_res = run_backtest(df, "strong_trend_ma5", backtest_months)
-        rr = calculate_risk_reward(c_now, l_now, df.index[-1])             # 1:2，上限 12%
-        if rr is None: return None
-        return {
-            "代號": ticker, "名稱": name, "現價": round(c_now, 2),
-            "今日低點": round(l_now, 2), "昨日低點": round(l_prev, 2),
-            "5MA": round(ma5_now, 2), "10MA": round(ma10_now, 2),
-            "站回均線": reclaim_label,
-            **rr, **(bt_res or {}),
-            "外資詳情": get_chip_link(ticker), "狀態": "強勢回測 5/10MA（底底低洗盤）⚡"
-        }
-    except Exception: return None
-
-
-# -------------------------------------------------
-# 策略集合
-# -------------------------------------------------
-STRATEGIES = {
-    "⚡ 強勢回測 5/10MA (底底低)": strategy_strong_trend_ma5,
-    "🌀 布林突破 (站穩所有均線+量增1.5倍)": strategy_bollinger_breakout,
-    "🛁 爆量回檔 (雙黑K站5MA)":    strategy_washout_rebound,
-    "🚀 回後買上漲 (紅K過昨高)":   strategy_pullback_buy_breakout,
-}
 
 # -------------------------------------------------
 # Sidebar
 # -------------------------------------------------
+with st.spinner("載入股票清單..."):
+    universe, universe_errors = load_universe()
+
 st.sidebar.header("股票來源")
 source = st.sidebar.radio("選擇", ["手動", "全市場"])
 
 if source == "手動":
     raw = st.sidebar.text_area("股票代碼", "2330.TW, 2317.TW, 2603.TW")
-    tickers = [x.strip() for x in raw.split(",") if x.strip()]
-    full_map = st.session_state.get("stock_map", {})
-    if not full_map:
-        with st.spinner("載入名稱庫..."):
-            st.session_state["stock_map"] = get_all_tw_tickers()
-            full_map = st.session_state["stock_map"]
-    stock_map = {t: full_map.get(t, t) for t in tickers}
+    tickers = list(dict.fromkeys(x.strip().upper() for x in raw.split(",") if x.strip()))
 else:
     if st.sidebar.button("重抓上市上櫃清單"):
-        with st.spinner("更新清單中..."):
-            st.session_state["stock_map"] = get_all_tw_tickers()
-            st.rerun()
-    stock_map = st.session_state.get("stock_map", {})
-    if not stock_map:
-        st.session_state["stock_map"] = get_all_tw_tickers()
-        stock_map = st.session_state["stock_map"]
-    st.sidebar.write(f"目前快取: {len(stock_map)} 檔")
-    limit = st.sidebar.slider("掃描數量", 50, 2000, 300)
-    tickers = list(stock_map.keys())[:limit]
+        fetch_market_list.clear()
+        fetch_volumes.clear()
+        st.session_state.pop("source_failures", None)
+        st.rerun()
+    volumes, volume_errors = load_volumes()
+    for msg in universe_errors + volume_errors:
+        st.sidebar.warning(msg)
+    industries = st.sidebar.multiselect(
+        "產業（不選 = 全部）", sorted({v["industry"] for v in universe.values()})
+    )
+    pool = [t for t, v in universe.items() if not industries or v["industry"] in industries]
+    pool.sort(key=lambda t: volumes.get(t, -1), reverse=True)
+    st.sidebar.write(f"符合範圍: {len(pool)} 檔（依成交量由大到小掃描）")
+    limit = len(pool)
+    if len(pool) > 50:
+        limit = st.sidebar.slider("掃描數量", 50, len(pool), min(300, len(pool)))
+    tickers = pool[:limit]
 
 st.sidebar.header("策略選擇")
 selected = [k for k in STRATEGIES if st.sidebar.checkbox(k, True)]
+washout_vol = st.sidebar.slider(
+    "爆量回檔：爆量倍數", 1.0, 3.0, 1.5, 0.1,
+    help="前一日成交量 ÷ 再往前 5 日均量，達到此倍數才算爆量"
+)
 st.sidebar.markdown("---")
 backtest_period = st.sidebar.selectbox(
-    "回測區間 (月)", [3, 6, 9, 12, 24],
+    "回測區間 (月)", [3, 6, 9, 12, 24], index=3,
     format_func=lambda x: f"過去 {x} 個月"
 )
 
@@ -820,36 +717,39 @@ tab_scan, tab_portfolio = st.tabs(["🔍 策略掃描", "📦 我的庫存"])
 with tab_portfolio:
     st.subheader(f"📦 {user_name} 的庫存清單")
     st.markdown("### 🔔 停損停利警示")
-    col_a1, col_a2 = st.columns([3, 1])
+    st.caption("只有按下按鈕時才會檢查，不會自動在背景執行。")
+    col_a1, col_a2 = st.columns([3, 1], vertical_alignment="bottom")
     with col_a1:
         alert_email = st.text_input("通知信箱（預設為登入帳號）", value=user_email, key="alert_email")
     with col_a2:
-        st.markdown("<br>", unsafe_allow_html=True)
-        if st.button("🔍 立即檢查並寄信", type="primary"):
-            df_check = load_portfolio(portfolio_ws)
-            if df_check.empty:
-                st.info("庫存是空的，無法檢查。")
-            else:
-                with st.spinner("正在抓取即時價格並檢查..."):
-                    triggered = check_and_alert(df_check, alert_email, force=True)
-                if triggered:
-                    for t in triggered:
-                        st.warning(
-                            f"{t['類型']} **{t['代號']} {t['名稱']}** "
-                            f"現價 {t['現價']}｜停損 {t['停損價'] or '—'}｜停利 {t['停利價'] or '—'}"
-                        )
-                    st.success(f"✅ 已寄出通知信到 {alert_email}")
-                else:
-                    st.success("✅ 所有持股均在停損停利範圍內，無需通知。")
+        run_check = st.button("🔍 立即檢查並寄信", type="primary")
+    if run_check:
+        if df_port.empty:
+            st.info("庫存是空的，無法檢查。")
+        else:
+            with st.spinner("正在抓取最新價格並檢查..."):
+                triggered, sent, missing = check_and_alert(df_port, alert_email)
+            for t in triggered:
+                st.warning(
+                    f"{t['類型']} **{t['代號']} {t['名稱']}** "
+                    f"現價 {t['現價']}｜停損 {t['停損價'] or '—'}｜停利 {t['停利價'] or '—'}"
+                )
+            if missing:
+                st.error(f"抓不到價格、未檢查：{', '.join(missing)}")
+            if triggered and sent:
+                st.success(f"✅ 已寄出通知信到 {alert_email}")
+            elif triggered:
+                st.error("有持股觸發，但通知信沒有寄出，請看上方錯誤訊息。")
+            elif not missing:
+                st.success("✅ 有設定停損停利的持股均在範圍內，無需通知。")
 
     st.markdown("---")
     with st.expander("➕ 手動新增持股", expanded=False):
-        full_map_p = st.session_state.get("stock_map", {}) or get_all_tw_tickers()
         col1, col2, col3 = st.columns(3)
         with col1:
             p_ticker = st.text_input("代號 (例: 2330.TW)", key="p_ticker")
-            p_name   = st.text_input("名稱", value=full_map_p.get(p_ticker, ""), key="p_name")
-            p_sector = st.text_input("族群", key="p_sector")
+            p_name   = st.text_input("名稱", value=universe.get(p_ticker, {}).get("name", ""), key="p_name")
+            p_sector = st.text_input("族群", value=universe.get(p_ticker, {}).get("industry", ""), key="p_sector")
         with col2:
             p_strategy  = st.selectbox("策略", list(STRATEGIES.keys()), key="p_strategy")
             p_buy_price = st.number_input("買入價", min_value=0.0, step=0.1, key="p_buy_price")
@@ -858,7 +758,7 @@ with tab_portfolio:
             p_sl   = st.number_input("停損價", min_value=0.0, step=0.1, key="p_sl")
             p_tp   = st.number_input("停利價", min_value=0.0, step=0.1, key="p_tp")
             p_note = st.text_input("備註", key="p_note")
-            p_date = st.date_input("買入日期", value=date.today(), key="p_date")
+            p_date = st.date_input("買入日期", value=today_tw(), key="p_date")
         if st.button("✅ 新增到庫存", type="primary"):
             if not p_ticker:
                 st.error("請輸入代號！")
@@ -871,150 +771,138 @@ with tab_portfolio:
                     "成本總額(元)": round(p_buy_price * p_lots * 1000, 0),
                     "張數": p_lots, "停損價": p_sl, "停利價": p_tp, "備註": p_note,
                 })
-                st.success(f"✅ {p_ticker} 已新增到庫存！")
+                st.session_state["flash"] = f"✅ {p_ticker} 已新增到庫存！"
                 st.rerun()
 
     st.markdown("---")
-    df_port = load_portfolio(portfolio_ws)
     if df_port.empty:
         st.info("庫存是空的，可以從掃描結果一鍵加入，或手動新增。")
     else:
-        def get_current_price(ticker):
-            try:
-                hist = yf.Ticker(ticker).history(period="5d", auto_adjust=False)
-                if not hist.empty and "Close" in hist.columns:
-                    return round(float(hist["Close"].dropna().iloc[-1]), 2)
-            except Exception:
-                pass
-            return None
-
-        if st.button("🔄 更新即時價格"):
-            with st.spinner("抓取即時價格..."):
-                st.session_state["live_prices"] = {
-                    tk: get_current_price(str(tk)) for tk in df_port["代號"].unique()
-                }
-        live_prices  = st.session_state.get("live_prices", {})
-        df_display   = df_port.copy()
-        df_display["現價"] = df_display["代號"].map(lambda x: live_prices.get(x, "—"))
-
-        def calc_pnl(row):
-            try:
-                if row["現價"] == "—": return "—"
-                return f"{round((float(row['現價']) - float(row['買入價'])) / float(row['買入價']) * 100, 2)}%"
-            except Exception: return "—"
-
-        df_display["損益(%)"] = df_display.apply(calc_pnl, axis=1)
-        st.dataframe(df_display, use_container_width=True)
-        st.markdown("##### 🗑️ 刪除持股")
-        del_idx = st.number_input(
-            "輸入要刪除的列號（從 0 開始）",
-            min_value=0, max_value=max(0, len(df_port) - 1), step=1, key="del_idx"
+        if st.button("🔄 更新最新價格"):
+            with st.spinner("抓取最新價格..."):
+                st.session_state["live_prices"] = get_latest_prices(df_port["代號"])
+        live_prices = st.session_state.get("live_prices", {})
+        df_display  = df_port.copy()
+        # 混合空白與數字的欄位先轉成數字，畫面才能正確排序
+        for col in ("買入價", "成本總額(元)", "張數", "停損價", "停利價"):
+            df_display[col] = pd.to_numeric(
+                df_display[col].astype(str).str.replace(",", ""), errors="coerce")
+        df_display["現價"] = pd.to_numeric(df_display["代號"].map(live_prices), errors="coerce")
+        buy = df_display["買入價"].where(df_display["買入價"] > 0)
+        df_display["損益(%)"] = (df_display["現價"] / buy - 1) * 100
+        st.dataframe(
+            df_display, width="stretch",
+            column_config={"損益(%)": st.column_config.NumberColumn(format="%.2f%%")},
         )
-        if st.button("確認刪除"):
-            delete_portfolio_row(portfolio_ws, int(del_idx))
-            st.success("已刪除！"); st.rerun()
+
+        st.markdown("##### 🗑️ 刪除持股")
+        del_idx = st.selectbox(
+            "選擇要刪除的持股", range(len(df_port)), index=None, placeholder="請選擇",
+            format_func=lambda i: (f"{i}｜{df_port.iloc[i]['代號']} {df_port.iloc[i]['名稱']}"
+                                   f"｜{df_port.iloc[i]['買入日期']}｜買入價 {df_port.iloc[i]['買入價']}"),
+        )
+        if st.button("確認刪除", disabled=del_idx is None):
+            row = df_port.iloc[del_idx]
+            if delete_portfolio_row(portfolio_ws, int(del_idx), row):
+                st.session_state["flash"] = f"已刪除 {row['代號']} {row['名稱']}"
+            else:
+                st.session_state["flash"] = "⚠️ 試算表內容已變動，沒有刪除，請重新選擇。"
+            st.rerun()
 
 # =================================================
 # 🔍 策略掃描
 # =================================================
+PCT_COLS  = ("漲幅", "5日乖離率", "紅K實體", "潛在獲利", "回測勝率", "平均獲利")
+MULT_COLS = ("量增倍數", "昨日爆量倍數")
+
+
+def render_results(strategy_name, rows):
+    if not rows:
+        return
+    st.subheader(f"📊 {strategy_name}　（{len(rows)} 筆）")
+    df_res = pd.DataFrame(rows)
+    config = {c: st.column_config.NumberColumn(format="%.2f") for c in df_res.select_dtypes("number")}
+    config |= {c: st.column_config.NumberColumn(format="%.2f%%") for c in PCT_COLS}
+    config |= {c: st.column_config.NumberColumn(format="%.2fx") for c in MULT_COLS}
+    config["總交易"]   = st.column_config.NumberColumn(format="%d")
+    config["外資詳情"] = st.column_config.LinkColumn("外資詳情", display_text="查看數據")
+    st.dataframe(df_res, width="stretch", hide_index=True, column_config=config)
+
+    st.markdown("**➕ 將篩選結果加入庫存：**")
+    existing_codes = set(df_port["代號"].astype(str))
+    cols_add = st.columns(5)
+    for idx, row in enumerate(rows):
+        with cols_add[idx % 5]:
+            key = f"add_{strategy_name}_{row['代號']}"
+            if row["代號"] in existing_codes:
+                st.button(f"✅ {row['代號']} 已在庫存", key=key, disabled=True)
+            elif st.button(f"{row['代號']} {row['現價']}", key=key):
+                append_to_portfolio(portfolio_ws, {
+                    "買入日期": today_tw().strftime("%Y-%m-%d"),
+                    "代號": row["代號"], "名稱": row["名稱"], "族群": row["族群"],
+                    "策略": strategy_name, "買入價": row["現價"],
+                    "停損價": row["停損價(SL)"], "停利價": row["停利價(TP)"],
+                })
+                st.session_state["flash"] = f"✅ {row['代號']} 已加入庫存！"
+                st.rerun()
+
+
+def run_scan():
+    result       = {k: [] for k in selected}
+    missing, bad = [], []
+    params       = {"washout_vol": washout_vol}
+    start        = (today_tw() - timedelta(days=HISTORY_DAYS)).isoformat()
+    progress     = st.progress(0.0, text="準備掃描...")
+    for i in range(0, len(tickers), 50):
+        batch = tuple(tickers[i: i + 50])
+        progress.progress(i / len(tickers), text=f"掃描中... {i + 1} ~ {i + len(batch)} / {len(tickers)} 檔")
+        data = download_with_retry(batch, start)
+        missing += [t for t in batch if t not in data]
+        for t, df in data.items():
+            info = universe.get(t, {"name": t, "industry": "—"})
+            try:
+                hits = scan_ticker(t, info, df, selected, params, backtest_period)
+            except Exception:
+                log.exception("分析失敗：%s", t)
+                bad.append(t)
+                continue
+            for k, row in hits.items():
+                result[k].append(row)
+    progress.empty()
+    st.session_state["scan_results"] = result
+    st.session_state["scan_meta"] = {
+        "time": now_tw(), "count": len(tickers), "months": backtest_period,
+        "washout_vol": washout_vol, "missing": missing, "bad": bad,
+    }
+
+
 with tab_scan:
-
-    def render_results(strategy_name, rows):
-        if not rows: return
-        st.subheader(f"📊 {strategy_name}　（{len(rows)} 筆）")
-        df_res = pd.DataFrame(rows)
-
-        if "布林中線" in df_res.columns:
-            target_cols = ["代號","名稱","族群","現價","布林上軌","布林中線","量增倍數",
-                           "停損價(SL)","停利價(TP)","潛在獲利","外資詳情"]
-        elif "紅K實體" in df_res.columns:
-            target_cols = ["代號","名稱","族群","現價","今日漲幅","紅K實體",
-                           "昨日最高","5MA","停損價(SL)","停利價(TP)","潛在獲利","外資詳情"]
-        elif "今日低點" in df_res.columns:
-            target_cols = ["代號","名稱","族群","現價","今日低點","昨日低點",
-                           "5MA","10MA","站回均線","停損價(SL)","停利價(TP)","潛在獲利","外資詳情"]
-        elif "5日乖離率" in df_res.columns:
-            target_cols = ["代號","名稱","族群","現價","漲幅","5日乖離率",
-                           "停損價(SL)","停利價(TP)","潛在獲利","外資詳情"]
-        else:
-            target_cols = ["代號","名稱","族群","現價","停損價(SL)","停利價(TP)","潛在獲利","外資詳情"]
-
-        final_cols = [c for c in target_cols if c in df_res.columns]
-        if "回測勝率" in df_res.columns:
-            final_cols += ["回測勝率", "平均獲利", "總交易"]
-        if "訊號日期" in df_res.columns and "訊號日期" not in final_cols:
-            final_cols = ["訊號日期"] + final_cols
-        other_cols = [c for c in df_res.columns
-                      if c not in final_cols and c not in target_cols and c != "策略"]
-
-        st.dataframe(
-            df_res[final_cols + other_cols], use_container_width=True,
-            column_config={"外資詳情": st.column_config.LinkColumn("外資詳情", display_text="查看數據")}
-        )
-
-        st.markdown("**➕ 將篩選結果加入庫存：**")
-        df_port_now    = load_portfolio(portfolio_ws)
-        existing_codes = set(df_port_now["代號"].astype(str).tolist()) if not df_port_now.empty else set()
-        cols_add = st.columns(min(len(rows), 5))
-        for idx, row in enumerate(rows):
-            with cols_add[idx % 5]:
-                btn_key = f"add_{strategy_name}_{row['代號']}_{idx}"
-                if row["代號"] in existing_codes:
-                    st.button(f"✅ {row['代號']} 已在庫存", key=f"exists_{btn_key}", disabled=True)
-                else:
-                    if st.button(f"{row['代號']} {row['現價']}", key=btn_key):
-                        append_to_portfolio(portfolio_ws, {
-                            "買入日期": date.today().strftime("%Y-%m-%d"),
-                            "代號": row.get("代號",""), "名稱": row.get("名稱",""),
-                            "族群": row.get("族群",""), "策略": strategy_name,
-                            "買入價": row.get("現價",""), "成本總額(元)": "",
-                            "張數": "", "停損價": row.get("停損價(SL)",""),
-                            "停利價": row.get("停利價(TP)",""), "備註": "",
-                        })
-                        st.success(f"✅ {row['代號']} 已加入庫存！"); st.rerun()
+    now = now_tw()
+    if now.weekday() < 5 and 9 <= now.hour < 14:
+        st.warning("現在可能是盤中，今日成交量與收盤價尚未確定，量增類訊號容易失準，建議收盤後再掃描。")
 
     if st.button("開始掃描", type="primary"):
         if not tickers:
             st.error("沒有股票代碼！")
+        elif not selected:
+            st.error("請至少選擇一個策略！")
         else:
-            if "sector_map" not in st.session_state:
-                with st.spinner("載入產業族群資料..."):
-                    st.session_state["sector_map"] = get_sector_map()
-            _sector_map = st.session_state["sector_map"]
-            result      = {k: [] for k in selected}
-            progress_bar = st.progress(0)
-            status_text  = st.empty()
-
-            for i in range(0, len(tickers), 50):
-                progress_bar.progress(min((i + 50) / len(tickers), 1.0))
-                batch_tickers = tickers[i: i + 50]
-                status_text.text(f"掃描中... {i+1} ~ {min(i+50, len(tickers))} / {len(tickers)} 檔")
-                data_dict = download_batch_data(batch_tickers)
-                if not data_dict:
-                    time.sleep(1); continue
-                for t, df_data in data_dict.items():
-                    name = stock_map.get(t, t)
-                    for k in selected:
-                        try:
-                            r = STRATEGIES[k](t, name, df_data, backtest_period)
-                            if r:
-                                r["族群"] = get_sector(t, _sector_map)
-                                r["策略"] = k
-                                result[k].append(r)
-                        except Exception:
-                            continue
-                time.sleep(0.2)
-
-            progress_bar.empty(); status_text.empty()
-            st.session_state["scan_results"] = result
+            run_scan()
             st.rerun()
 
     if "scan_results" in st.session_state:
-        result     = st.session_state["scan_results"]
-        total_hits = sum(len(v) for v in result.values())
+        result, meta = st.session_state["scan_results"], st.session_state["scan_meta"]
+        st.caption(f"掃描時間 {meta['time']:%Y-%m-%d %H:%M}｜{meta['count']} 檔｜"
+                   f"回測 {meta['months']} 個月｜爆量 {meta['washout_vol']} 倍")
+        if meta["missing"]:
+            with st.expander(f"⚠️ {len(meta['missing'])} 檔抓不到行情，未納入掃描"):
+                st.write(", ".join(meta["missing"]))
+        if meta["bad"]:
+            st.warning(f"{len(meta['bad'])} 檔分析時發生錯誤：{', '.join(meta['bad'])}")
         for k in selected:
             render_results(k, result.get(k, []))
-        if total_hits == 0:
-            st.info("掃描完成，沒有符合條件的股票。")
-        else:
+        total_hits = sum(len(result.get(k, [])) for k in selected)
+        if total_hits:
             st.success(f"✅ 掃描完成，共找到 {total_hits} 筆符合訊號。")
+        else:
+            st.info("掃描完成，沒有符合條件的股票。")
